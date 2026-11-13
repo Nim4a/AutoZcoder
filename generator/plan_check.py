@@ -48,8 +48,9 @@ POLL = "https://zcode.z.ai/api/v1/oauth/cli/poll/"
 AUTHORIZE = "https://chat.z.ai/api/oauth/authorize"
 
 # The gift/preview list is version-gated: 3.14.3..3.16.0 answer [], 3.16.1+
-# name the plan. 3.16.3 is the client build this repo tracks.
-APP_VERSION = (os.environ.get("ZAI_APP_VERSION") or "3.16.3").strip() or "3.16.3"
+# name the plan, and marketing offers need 3.17.1+. Track the current desktop
+# build; a stale pin silently empties the preview and reads as "no plan".
+APP_VERSION = (os.environ.get("ZAI_APP_VERSION") or "3.18.0").strip() or "3.18.0"
 BRIDGE_REDIRECT = (
     "https://zcode.z.ai/app/oauth/login?redirect=zcode%3A%2F%2Foauth%2Fcallback"
     f"&app_version={APP_VERSION}"
@@ -65,6 +66,8 @@ PREVIEW = (f"https://zcode.z.ai/api/v1/zcode-plan/billing/preview"
 CLAIM = "https://zcode.z.ai/api/v1/zcode-plan/billing/claim"
 EVENT = "https://zcode.z.ai/api/v1/event/report"
 TOUCH = "https://zcode.z.ai/api/v1/marketing/touch"
+# `seq=0` is what the desktop client sends for the first page of deliveries.
+TOUCH_FEED = f"{TOUCH}?seq=0"
 
 try:
     import certifi
@@ -216,6 +219,22 @@ def is_campaign_plan(plan_id: str) -> bool:
     return (plan_id or "").strip() in CAMPAIGN_PLAN_IDS
 
 
+# Campaign cards rotate their plan_id on every drop, so the upstream *name* is
+# the only stable key: discover the current id from the delivery, then claim
+# that id. Filtering on a name seen in the wild beats pinning `-1024`/`-500m`,
+# which expire.
+CAMPAIGN_PLAN_NAMES = ("ZCODE GLOBAL BUILD", "ZCODE WEEKEND BUILD")
+
+
+def normalize_plan_name(name) -> str:
+    """Collapse case and whitespace so a wrapped/oddly spaced name still matches."""
+    return " ".join(str(name or "").upper().split())
+
+
+def is_campaign_plan_name(name) -> bool:
+    return normalize_plan_name(name) in CAMPAIGN_PLAN_NAMES
+
+
 # The 16 static headers the upstream fingerprints (upstream.py STATIC_HEADERS).
 STATIC_HEADERS = {
     "accept": "*/*",
@@ -238,13 +257,38 @@ def per_account_device_mid(token: str) -> str:
     return str(_u.uuid5(_u.NAMESPACE_URL, 'zcode-device:' + token))
 
 
+_TZ_CACHE = None
+
+
+def client_timezone() -> str:
+    """Timezone the client claims.
+
+    A fixed personal zone shipped to every account (the old `Asia/Tehran`)
+    correlates every signup, claim and message to one operator regardless of
+    the exit IP. Prefer an explicit override, then the exit IP's own zone, then
+    UTC — the gateway fingerprint's neutral default.
+    """
+    global _TZ_CACHE
+    if _TZ_CACHE:
+        return _TZ_CACHE
+    tz = (os.environ.get("ZAI_CLIENT_TIMEZONE") or "").strip()
+    if not tz:
+        try:
+            from fingerprint import exit_ip_geo
+            _, tz = exit_ip_geo(os.environ.get("ZAI_PROXY") or None)
+        except Exception:
+            tz = ""
+    _TZ_CACHE = (tz or "UTC").strip() or "UTC"
+    return _TZ_CACHE
+
+
 def build_headers(access_token=None, device_mid=None, include_api_key=True):
     h = dict(STATIC_HEADERS)
     h.update({
         "user-agent": f"ZCode/{APP_VERSION} ai-sdk/provider-utils/4.0.27 runtime/node.js/24",
         "x-device-mid": device_mid or per_account_device_mid(access_token),
         "x-client-language": "en-US",
-        "x-client-timezone": "Asia/Tehran",
+        "x-client-timezone": client_timezone(),
         "x-os-category": "windows",
         "x-os-version": "10.0.26200",
         "x-platform": "win32-x64",
@@ -339,21 +383,49 @@ def _active_ids(data: dict) -> list:
             if p.get("status") == "active" and p.get("plan_id")]
 
 
+def _plan_error(message, kind, *, code=-1, route_problem=True):
+    return {"code": code, "msg": message, "error": message, "error_kind": kind,
+            "route_problem": route_problem, "plans": [], "starter": False,
+            "start_plans": [], "entitlements": [], "raw": {}}
+
+
 def get_plan(zcode_jwt, log=print):
     """Read balance + entitlements. <=63M-token plans may appear only in
     `plans[].entitlements[]` (with `effective_at`) until they go live."""
     try:
         r = _request("GET", BALANCE, headers=build_headers(zcode_jwt), timeout=30,
                      verify=_VERIFY, log=log)
-    except requests.RequestException as e:
+    except Exception as e:
         log(f"  plan: balance failed ({type(e).__name__})")
-        return None
+        return _plan_error(f"balance transport failed ({type(e).__name__})", "transport")
+    if not 200 <= r.status_code < 300:
+        return _plan_error(f"balance HTTP {r.status_code}", "http")
     try:
         j = r.json()
     except Exception:
-        log(f"  plan: balance non-json {r.status_code} {r.text[:150]}")
-        return None
-    data = j.get("data") or {}
+        return _plan_error("balance non-json response", "non_json")
+    if not isinstance(j, dict) or type(j.get("code")) is not int:
+        return _plan_error("balance malformed envelope", "malformed")
+    if j["code"] != 0:
+        return _plan_error(f"balance business failure (code={j['code']})", "business",
+                           code=j["code"], route_problem=j["code"] in (3012, 405, -1))
+    data = j.get("data")
+    if not isinstance(data, dict):
+        return _plan_error("balance malformed data", "malformed")
+    for key in ("plans", "balances"):
+        items = data.get(key, [])
+        if not isinstance(items, list) or any(not isinstance(p, dict) for p in items):
+            return _plan_error(f"balance malformed {key}", "malformed")
+        if any(p.get("plan_id") is not None and not isinstance(p["plan_id"], str)
+               for p in items):
+            return _plan_error(f"balance malformed {key} plan_id", "malformed")
+    for p in data.get("plans", []):
+        ents = p.get("entitlements", [])
+        if not isinstance(ents, list) or any(
+                not isinstance(e, dict) or
+                (e.get("plan_id") is not None and not isinstance(e["plan_id"], str))
+                for e in ents):
+            return _plan_error("balance malformed entitlements", "malformed")
     ids = _active_ids(data)
     entitlements = []
     for p in (data.get("plans") or []):
@@ -521,6 +593,12 @@ def preview_plans(zcode_jwt, log=print, *, strict=False) -> list:
         if code not in (0, 200):
             raise PreviewError(f"preview business failure (code={code})", kind="business",
                                code=code, route_problem=code in (3012, 405, -1))
+        # `data: null` is how upstream answers "nothing is offered to this
+        # account" — a valid empty list, not a broken envelope. Treating it as
+        # malformed marked every already-entitled account as a route problem.
+        if j.get("data") is None:
+            log(f"  plan: preview {r.status_code} code={code} plans=[] (no offers)")
+            return []
         if not isinstance(j.get("data"), (dict, list)):
             raise PreviewError("preview malformed data", kind="malformed")
     except PreviewError as e:
@@ -538,6 +616,109 @@ def preview_plans(zcode_jwt, log=print, *, strict=False) -> list:
         plans.append(p)
     log(f"  plan: preview {r.status_code} code={j.get('code')} plans={[p['plan_id'] for p in plans]}")
     return plans
+
+
+def _card_plan_name(content: dict, plan_id: str) -> str:
+    """Card title from the delivery's own `zcode_plan` metadata, else the id."""
+    for key in ("background", "hero"):
+        details = ((content.get(key) or {}).get("args") or {}).get("zcode_plan")
+        if isinstance(details, dict) and details.get("plan_id") == plan_id:
+            return str(details.get("name") or plan_id)
+    return plan_id
+
+
+def marketing_plans(zcode_jwt, log=print) -> list:
+    """Claimable cards from GET /marketing/touch, deduped by plan_id.
+
+    This is a separate inventory from the billing preview: the Start Plan only
+    appears in the preview, while Global/Weekend Build only appear as marketing
+    deliveries (banner/popup buttons whose action is `claim_zcode_plan`). A
+    failed feed raises PreviewError instead of reading as "no cards".
+    """
+    try:
+        r = _request("GET", TOUCH_FEED, headers=build_headers(zcode_jwt),
+                     timeout=30, verify=_VERIFY, log=log, tries=2)
+    except Exception as e:
+        raise PreviewError(f"marketing transport failed ({type(e).__name__})",
+                           kind="transport") from e
+    if not 200 <= r.status_code < 300:
+        raise PreviewError(f"marketing HTTP {r.status_code}", kind="http",
+                           route_problem=(r.status_code in (403, 405, 408, 429)
+                                          or r.status_code >= 500))
+    try:
+        j = r.json()
+    except Exception as e:
+        raise PreviewError("marketing non-json response", kind="non_json") from e
+    if not isinstance(j, dict) or type(j.get("code")) is not int:
+        raise PreviewError("marketing malformed envelope", kind="malformed")
+    if j["code"] not in (0, 200):
+        raise PreviewError(f"marketing business failure (code={j['code']})",
+                           kind="business", code=j["code"],
+                           route_problem=j["code"] in (3012, 405, -1))
+    data = j.get("data") if isinstance(j.get("data"), dict) else {}
+    deliveries = data.get("deliveries")
+    if not isinstance(deliveries, list):
+        raise PreviewError("marketing response has no deliveries", kind="malformed")
+    plans, seen = [], set()
+    for delivery in deliveries:
+        if not isinstance(delivery, dict):
+            continue
+        campaign = str(delivery.get("campaign_id") or "")
+        for slot in ("banner", "popup"):
+            content = delivery.get(slot)
+            if not isinstance(content, dict):
+                continue
+            for button in content.get("buttons") or []:
+                action = (button or {}).get("action") or {}
+                if action.get("type") != "claim_zcode_plan":
+                    continue
+                pid = str((action.get("args") or {}).get("plan_id") or "").strip()
+                if not pid or pid in seen:
+                    continue
+                # reward copy alone is not an offer: the button's plan_id is
+                seen.add(pid)
+                plans.append({"plan_id": pid, "name": _card_plan_name(content, pid),
+                              "campaign_id": campaign, "source": "marketing",
+                              "claimable": True})
+    log(f"  plan: marketing plans={[p['plan_id'] for p in plans]}")
+    return plans
+
+
+def claimable_plans(zcode_jwt, log=print, *, daily_only=False, strict=False,
+                    include_billing=True) -> list:
+    """Every claimable plan from both inventories, deduped by plan_id.
+
+    One source failing is a warning while the other still has offers; strict
+    callers get a PreviewError only when nothing is claimable *and* a source
+    actually failed. `daily_only` narrows to the rotating campaign cards, whose
+    names are stable while their ids are not. `include_billing=False` is for
+    accounts that already hold a Start Plan: only the marketing feed matters.
+    """
+    errors, offers, seen = [], [], set()
+    sources = []
+    if include_billing:
+        sources.append(("billing",
+                        lambda: preview_plans(zcode_jwt, log=log, strict=True)))
+    sources.append(("marketing", lambda: marketing_plans(zcode_jwt, log=log)))
+    for label, load in sources:
+        try:
+            found = load()
+        except PreviewError as e:
+            log(f"  plan: {label} unavailable ({e})")
+            errors.append(e)
+            continue
+        for plan in found:
+            pid = str(plan.get("plan_id") or "").strip()
+            if not pid or pid in seen:
+                continue
+            seen.add(pid)
+            offers.append(plan)
+    if daily_only:
+        offers = [p for p in offers if is_campaign_plan_name(p.get("name"))]
+    log(f"  plan: claimable plans={[p['plan_id'] for p in offers]}")
+    if strict and not offers and errors:
+        raise errors[0]
+    return offers
 
 
 def claim_plan(zcode_jwt, plan_id, verify_param="", region="", log=print) -> dict:
@@ -566,12 +747,17 @@ def claim_plan(zcode_jwt, plan_id, verify_param="", region="", log=print) -> dic
         r = _request("POST", CLAIM, headers=h,
                      json={"plan_id": plan_id}, timeout=30,
                      verify=_VERIFY, log=log, tries=1)
-    except requests.RequestException as e:
-        return {"code": -1, "msg": f"request failed: {type(e).__name__}"}
+    except Exception as e:
+        return {"code": -1, "msg": f"request failed: {type(e).__name__}", "error_kind": "transport"}
+    if not 200 <= r.status_code < 300:
+        return {"code": -1, "msg": f"claim HTTP {r.status_code}", "error_kind": "http"}
     try:
-        return r.json()
+        j = r.json()
     except Exception:
-        return {"code": -1, "msg": f"non-json {r.status_code} {r.text[:150]}"}
+        return {"code": -1, "msg": f"non-json {r.status_code}", "error_kind": "non_json"}
+    if not isinstance(j, dict) or type(j.get("code")) is not int:
+        return {"code": -1, "msg": "malformed claim envelope", "error_kind": "malformed"}
+    return j
 
 
 def check_account_plan(chat_token, log=print):

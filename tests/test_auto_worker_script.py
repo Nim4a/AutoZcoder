@@ -125,7 +125,7 @@ def test_direct_overrides_inherited_proxy_and_pool(worker, monkeypatch, capsys):
     assert 'ZAI_PROXY' not in os.environ
     worker.ns['pick_verified_proxy'].assert_not_called()
     worker.claim.claim_start.assert_called_once_with(
-        'PRIVATE_TOKEN', log=worker.ns['logger'].info, force_direct=True)
+        'PRIVATE_TOKEN', log=worker.ns['logger'].info, force_direct=True, proxy_fallback=False)
 
 
 def test_proxy_picks_route_before_mail_and_uses_claim_route(worker, monkeypatch, capsys):
@@ -139,7 +139,7 @@ def test_proxy_picks_route_before_mail_and_uses_claim_route(worker, monkeypatch,
     assert observed == ['socks5://proxy.test:1080']
     assert os.environ['ZAI_PROXY'] == 'socks5://proxy.test:1080'
     worker.claim.claim_start.assert_called_once_with(
-        'PRIVATE_TOKEN', log=worker.ns['logger'].info, force_direct=False)
+        'PRIVATE_TOKEN', log=worker.ns['logger'].info, force_direct=False, proxy_fallback=False)
 
 
 def test_proxy_plancheck_failure_does_not_retry_direct(worker, monkeypatch, capsys):
@@ -274,7 +274,8 @@ def test_finish_failure_never_enters_success_or_signup_retry(worker, monkeypatch
 
 @pytest.fixture
 def signup_flow(worker, monkeypatch):
-    names = {'signup', '_save_recovery_account', 'jwt_payload', 'token_email', 'is_guest_token'}
+    names = {'signup', '_save_recovery_account', 'jwt_payload', 'token_email', 'is_guest_token',
+             '_captcha_verify_hook', '_captcha_options_hook', '_signup_payload'}
     tree = ast.parse(SOURCE.read_text(encoding='utf-8'))
     module = ast.Module(body=[node for node in tree.body
                              if isinstance(node, ast.FunctionDef) and node.name in names],
@@ -306,7 +307,7 @@ def signup_flow(worker, monkeypatch):
     def on_response(event, callback):
         callback(types.SimpleNamespace(
             url='https://chat.z.ai/api/v1/auths/signup', status=200,
-            request=types.SimpleNamespace(method='POST'),
+            request=types.SimpleNamespace(method='POST', headers={}, post_data_json={}),
             text=lambda: '{"success":true}', headers={}))
 
     page.evaluate.side_effect = evaluate
@@ -324,7 +325,14 @@ def signup_flow(worker, monkeypatch):
         'SELECTORS': {name: name for name in (
             'continue_with_email', 'email_input', 'password_input', 'signup_button',
             'name_input', 'create_account_button', 'captcha_start', 'slider')},
-        'BROWSER_ARGS': [], 'CAPTCHA_VERIFY_HOOK': '', 'AVATAR_DATA_URI': 'fixture',
+        'BROWSER_ARGS': [], 'AVATAR_DATA_URI': 'fixture',
+        # The live scene fetch is a network call; the fixture pins it so the
+        # signup flow exercises capture, not /client/configs.
+        'fetch_captcha_config': Mock(return_value={'sceneId': 'scene-fixture',
+                                                   'region': 'sgp', 'prefix': 'p'}),
+        'SIGNUP_CAPTCHA_SCENE': 'scene-fixture',
+        'SIGNUP_CAPTCHA_PREFIX': 'p',
+        'SIGNUP_CAPTCHA_REGION': 'sgp',
         'CaptchaSolver': Mock(return_value=Mock(solve=Mock(return_value='SOLVED'))),
         'take_screenshot': Mock(), '_rm_profile': Mock(), 'notify_gateway': Mock(),
         '_enter_signup_form': Mock(return_value=page.locator.return_value),
@@ -666,3 +674,45 @@ def test_request_routes_are_thread_local(routes, monkeypatch):
     assert not direct.is_alive() and not proxied.is_alive()
     assert None in results
     assert {'http': 'socks5://proxy.test:1080', 'https': 'socks5://proxy.test:1080'} in results
+
+def test_mint_helper_delegates_to_the_claim_sidecar(monkeypatch):
+    """mint mode must reuse claim_start's minter, and never invent a token."""
+    tree = ast.parse(SOURCE.read_text(encoding='utf-8'))
+    node = next(n for n in tree.body
+                if isinstance(n, ast.FunctionDef) and n.name == '_mint_captcha')
+    namespace = {}
+    exec(compile(ast.Module(body=[node], type_ignores=[]), str(SOURCE), 'exec'), namespace)
+
+    stub = types.ModuleType('claim_start')
+    stub._captcha_token = lambda log, **kw: ('P' * 280, 'sgp')
+    monkeypatch.setitem(sys.modules, 'claim_start', stub)
+    logs = []
+    assert namespace['_mint_captcha'](logs.append) == 'P' * 280
+    assert any('verify param ready' in line for line in logs)
+
+    stub._captcha_token = lambda log, **kw: ('', '')
+    assert namespace['_mint_captcha'](logs.append) == ''
+
+    def boom(log, **kw):
+        raise RuntimeError('solver down')
+
+    stub._captcha_token = boom
+    assert namespace['_mint_captcha'](logs.append) == ''
+    assert any('solver crashed' in line for line in logs)
+
+def test_mint_helper_accepts_a_logger_object(monkeypatch):
+    """main.py passes its Logger, not a callable; that used to raise TypeError."""
+    tree = ast.parse(SOURCE.read_text(encoding='utf-8'))
+    node = next(n for n in tree.body
+                if isinstance(n, ast.FunctionDef) and n.name == '_mint_captcha')
+    namespace = {}
+    exec(compile(ast.Module(body=[node], type_ignores=[]), str(SOURCE), 'exec'), namespace)
+
+    stub = types.ModuleType('claim_start')
+    seen = []
+    stub._captcha_token = lambda log, **kw: (seen.append(log), ('P' * 280, 'sgp'))[1]
+    monkeypatch.setitem(sys.modules, 'claim_start', stub)
+
+    logger = logging.getLogger('mint-logger-test')
+    assert namespace['_mint_captcha'](logger) == 'P' * 280
+    assert seen and callable(seen[0])

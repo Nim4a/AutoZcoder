@@ -25,6 +25,7 @@ import threading
 import time
 from collections import deque
 from pathlib import Path
+from .captcha_tickets import CaptchaTicketPool
 
 
 def _gen_dir_under(path: Path) -> Path | None:
@@ -915,6 +916,8 @@ class GenWorker:
         self._thread = None
         self._finalized = False
         self._finalize_lock = threading.Lock()
+        self._lifecycle_lock = threading.Lock()
+        self._started = False
 
     def _rows_now(self) -> int:
         try:
@@ -925,6 +928,15 @@ class GenWorker:
             return 0
 
     def start(self):
+        with self._lifecycle_lock:
+            if self.stopped or self._finalized or self._started or self.state != "starting":
+                return
+            self._started = True
+            failed = self._start()
+        if failed:
+            self._finish()
+
+    def _start(self):
         env = os.environ.copy()
         env.update(self.env)
         env["PYTHONUNBUFFERED"] = "1"
@@ -937,16 +949,22 @@ class GenWorker:
         except Exception as e:
             self.state = "failed"
             self.lines.append(f"launch error: {type(e).__name__}")
-            self.result = {"qualified": False, "category": "launch_error", "error": "Worker could not launch"}
-            self._finish()
-            return
+            self.result = {"qualified": False, "category": "launch_failed", "error": "Worker could not launch"}
+            return True
         self.state = "running"
-        self._thread = threading.Thread(target=self._pump, daemon=True, name=self.name + "-output")
         try:
+            self._thread = threading.Thread(target=self._pump, daemon=True, name=self.name + "-output")
             self._thread.start()
         except Exception:
-            self.stop()
-            self._finish()
+            self._thread = None
+            _kill_tree(self.proc)
+            self.proc.wait()
+            if self.proc.stdout:
+                self.proc.stdout.close()
+            self.state = "failed"
+            self.result = {"qualified": False, "category": "launch_failed", "error": "Worker output thread could not start"}
+            return True
+        return False
 
     def _finish(self):
         with self._finalize_lock:
@@ -1046,11 +1064,13 @@ class GenWorker:
         return None
 
     def stop(self):
-        self.stopped = True
-        self.state = "killed"
-        if self.proc and self.proc.poll() is None:
-            _kill_tree(self.proc)
-        if self.proc is None:
+        with self._lifecycle_lock:
+            self.stopped = True
+            self.state = "killed"
+            if self.proc and self.proc.poll() is None:
+                _kill_tree(self.proc)
+            never_started = not self._started
+        if never_started:
             self._finish()
 
     def alive(self) -> bool:
@@ -1071,7 +1091,7 @@ class GenWorker:
             "giveaway500_unavailable": self.giveaway500_unavailable,
             "start_plan": self.start_plan,
             "global_build": getattr(self, "global_build", False),
-            "lines": list(self.lines)[-80:],
+            "lines": list(self.lines.copy())[-80:],
         }
 
 
@@ -1608,13 +1628,15 @@ class ClaimJob:
 
     def __init__(self, name: str, email: str, mode: str, proxy: str,
                  gen_dir: Path, python_exe: str, invite_code: str,
-                 data_dir: Path | None = None, kind: str = "start", child_env=None):
+                 data_dir: Path | None = None, kind: str = "start", child_env=None,
+                 ticket_pool: "CaptchaTicketPool | None" = None):
         self.name, self.email, self.mode, self.proxy = name, email, mode, proxy
         self.kind = kind if kind in ("100m", "500m", "start") else "start"
         self.gen_dir = Path(gen_dir)
         self.data_dir = Path(data_dir) if data_dir else self.gen_dir / "output"
         self.python_exe = python_exe
         self.child_env = child_env or {}
+        self.ticket_pool = ticket_pool
         self.argv = self._build_argv()
         self.invite_code = invite_code
         self.proc: subprocess.Popen | None = None
@@ -1627,6 +1649,9 @@ class ClaimJob:
         self.lines: deque[str] = deque(maxlen=220)
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
+        self._finalize_lock = threading.Lock()
+        self._finalized = False
+        self._started = False
         self.on_exit = None          # set by the gateway (claim settle hook)
 
     def _build_argv(self) -> list[str]:
@@ -1648,12 +1673,22 @@ class ClaimJob:
         """Fix the route once it has been resolved (the job is queued before)."""
         self.mode, self.proxy = mode, proxy
         self.argv = self._build_argv()
+        # Route resolution can take minutes, so a ticket is claimed here —
+        # right before the child starts — instead of when the job was queued.
+        if self.ticket_pool is not None and "ZAI_CAPTCHA_PARAM" not in self.child_env:
+            ticket = self.ticket_pool.take()
+            if ticket is not None:
+                self.child_env = dict(self.child_env,
+                                      ZAI_CAPTCHA_PARAM=ticket.param,
+                                      ZAI_CAPTCHA_REGION=ticket.region)
 
     def fail(self, message: str) -> None:
-        self.lines.append(message)
-        self.state = "failed"
-        self.finished = time.time()
-        self.done.set()
+        with self._lock:
+            if self._started or self._finalized:
+                return
+            self.lines.append(message)
+            self.state = "failed"
+        self._finish(notify=False)
 
     def alive(self) -> bool:
         if self.proc is not None:
@@ -1663,9 +1698,12 @@ class ClaimJob:
 
     def start(self):
         with self._lock:
-            if self.stopped:
+            if self.stopped or self._finalized or self._started or self.state != "starting":
                 return
-            self._start()
+            self._started = True
+            failed = self._start()
+        if failed:
+            self._finish()
 
     def _start(self):
         env = os.environ.copy()
@@ -1687,11 +1725,20 @@ class ClaimJob:
         except Exception as e:
             self.state = "failed"
             self.lines.append(f"launch error: {e}")
-            self.finished = time.time()
-            self.done.set()
-            return
-        self._thread = threading.Thread(target=self._pump, daemon=True)
-        self._thread.start()
+            return True
+        try:
+            self._thread = threading.Thread(target=self._pump, daemon=True)
+            self._thread.start()
+        except Exception:
+            self._thread = None
+            _kill_tree(self.proc)
+            self.proc.wait()
+            if self.proc.stdout:
+                self.proc.stdout.close()
+            self.state = "failed"
+            self.lines.append("claim output thread could not start")
+            return True
+        return False
 
     def to_public(self) -> dict:
         # strip the private claim JWT before the result reaches the dashboard
@@ -1703,9 +1750,21 @@ class ClaimJob:
                 "proxy": re.sub(r"//[^/]*@", "//", self.proxy) if self.proxy else "", "state": self.state,
                 "elapsed": int((self.finished or time.time()) - self.started) if self.started else 0,
                 "result": res,
-                "lines": list(self.lines)[-12:]}
+                "lines": list(self.lines.copy())[-12:]}
 
     def _pump(self):
+        try:
+            self._pump_body()
+        except Exception:
+            _kill_tree(self.proc)
+            if self.proc:
+                self.proc.wait()
+            self.state = "killed" if self.stopped else "failed"
+            log.exception("claim output processing failed for %s", self.name)
+        finally:
+            self._finish()
+
+    def _pump_body(self):
         import json as _json
         assert self.proc and self.proc.stdout
         for line in self.proc.stdout:
@@ -1726,31 +1785,40 @@ class ClaimJob:
                 continue
             self.lines.append(line)
         self.proc.wait()
-        self.finished = time.time()
         self.state = "killed" if self.stopped else "exited" if self.proc.returncode == 0 else "failed"
+
+    def _finish(self, notify=True):
+        with self._finalize_lock:
+            if self._finalized:
+                return
+            self._finalized = True
+        self.finished = time.time()
         # completion hook: let the gateway re-settle the account (a dead
         # account that just claimed a plan must return to rotation)
-        if self.on_exit:
-            try:
+        try:
+            if notify and self.on_exit:
                 self.on_exit(self)
-            except Exception:
-                log.exception("claim on_exit callback failed for %s", self.email)
-        self.done.set()
+        except Exception:
+            log.exception("claim on_exit callback failed for %s", self.email)
+        finally:
+            self.done.set()
 
     def stop(self):
         with self._lock:
             self.stopped = True
             _kill_tree(self.proc)
             self.state = "killed"
-            self.finished = time.time()
-            self.done.set()
+            never_started = not self._started
+        if never_started:
+            self._finish(notify=False)
 
 
 class GeneratorManager:
     """Owns worker processes + pipeline options. One manager per gateway."""
 
     def __init__(self, gen_dir: str | Path, on_account=None, python_exe: str = "",
-                 data_dir: str | Path = None):
+                 data_dir: str | Path = None, captcha_tickets: int = 0,
+                 captcha_ticket_ttl: int = 75):
         self.gen_dir = Path(gen_dir)
         self.on_account = on_account        # callback(dict) -> pool registration
         self.python_exe = resolve_python(python_exe)
@@ -1775,6 +1843,12 @@ class GeneratorManager:
         self.claims: dict[str, ClaimJob] = {}
         self.checker = ProxyChecker(self.gen_dir, self.python_exe,
                                     data_dir=self.data_dir)
+        # Prefetched claim tickets (0 = off): the minter thread lives as long
+        # as this manager, so it is stopped with the gateway.
+        self._captcha_tickets = CaptchaTicketPool(
+            size=captcha_tickets, ttl_seconds=captcha_ticket_ttl)
+        if self._captcha_tickets.enabled:
+            self._captcha_tickets.start()
         self._seq = 0
         self._lock = threading.Lock()
         self._registration_lock = threading.Lock()
@@ -3305,7 +3379,7 @@ class GeneratorManager:
             self.set_options(**kw)
 
     def set_options(self, **kw):
-        if "captcha" in kw and kw["captcha"] in ("manual", "ai", "classic", "auto"):
+        if "captcha" in kw and kw["captcha"] in ("manual", "ai", "classic", "auto", "mint"):
             self.captcha = kw["captcha"]
         if "captcha_strategy" in kw and kw["captcha_strategy"] in ("ai", "classic", "auto"):
             self.captcha_strategy = kw["captcha_strategy"]
@@ -3544,11 +3618,11 @@ class GeneratorManager:
             emit = lambda line: log.info("playwright-setup: %s", line)
         return self.playwright.ensure(self.python_exe, emit)
 
-    def _ensure_display(self, *, interactive: bool = False) -> str:
+    def _ensure_display(self, *, interactive: bool = False, mode: str | None = None) -> str:
         """Headed signup needs X11. Own a virtual display when Xvfb is available."""
         if not sys.platform.startswith("linux"):
             return ""
-        mode = getattr(self, "browser_display", "auto")
+        mode = mode if mode is not None else getattr(self, "browser_display", "auto")
         if os.environ.get("DISPLAY") and (interactive or mode != "virtual"):
             return ""
         if interactive:
@@ -3709,12 +3783,7 @@ class GeneratorManager:
         # must own it and clean it up at shutdown.
         if __import__('sys').platform.startswith("linux"):
             snapshot.browser_display = "virtual" if background else "desktop"
-            original = self.browser_display
-            try:
-                self.browser_display = snapshot.browser_display
-                problem = self._ensure_display(interactive=False)
-            finally:
-                self.browser_display = original
+            problem = self._ensure_display(interactive=False, mode=snapshot.browser_display)
             if problem:
                 raise ValueError(problem)
             snapshot._display = self._display
@@ -3734,7 +3803,8 @@ class GeneratorManager:
         snapshot = self._auto_runtime_snapshot
         env = snapshot._worker_env(name)
         env.update(ZAI_AUTO_GENERATE="1", ZAI_ROUTE_POLICY=config["ip_source"],
-                   ZAI_WORKER_ID=name, ZAI_PROXY_RETRIES="0", ZAI_AUTO_RUN_ID=attempt_id.rsplit("-", 1)[0])
+                   ZAI_WORKER_ID=name, ZAI_PROXY_RETRIES="0", ZAI_AUTO_RUN_ID=attempt_id.rsplit("-", 1)[0],
+                   ZAI_AUTO_ATTEMPT_ID=attempt_id)
         private = self.data_dir / "auto-private"
         private.mkdir(mode=0o700, exist_ok=True)
         env["ZAI_AUTO_ROUTE_FILE"] = str(private / (name + ".json"))
@@ -3746,6 +3816,11 @@ class GeneratorManager:
             self.workers[name] = worker
         worker.start()
         return worker
+
+    def record_auto_registration(self, run_id: str, attempt_id: str, account_id: str) -> None:
+        if run_id != self.auto_generate.status()["id"] or not attempt_id.startswith(run_id + "-"):
+            raise ValueError("registration does not belong to this auto run")
+        self.auto_generate.record_registration(attempt_id, account_id)
 
     def _worker_log_path(self, name: str) -> Path:
         """Sorted per-worker logs: <data>/logs/workers/<name>_<HHMMSS>.log"""
@@ -3905,6 +3980,10 @@ class GeneratorManager:
         }
         if self.captcha != "manual":
             env["ZAI_CAPTCHA_STRATEGY"] = self.captcha_strategy
+        # Signup captcha without a drag: the child mints the Aliyun param with
+        # the bundled captcha-mint sidecar and submits the signup itself.
+        if self.captcha == "mint":
+            env["ZAI_CAPTCHA_MINT"] = "1"
         env["ZAI_CUSTOM_AI"] = "1" if self.custom_ai_url else "0"
         env["ZAI_GATEWAY_KEY"] = self._client_key_for_children
         env["ZAI_GATEWAY_AI_MODEL"] = "GLM-5.3-Flash"
@@ -3943,6 +4022,8 @@ class GeneratorManager:
         if w.stopped or self._closed.is_set():
             w.result = {"qualified": False, "category": "stopped" if w.stopped else "failed"}
             return
+        if w.result.get("category") == "launch_failed":
+            return
         if w.env.get("ZAI_AUTO_GENERATE") == "1":
             category = w.script_result.get("category", "failed")
             if category != "generated":
@@ -3957,6 +4038,8 @@ class GeneratorManager:
                 w.result = {"qualified": False, "category": category, "error": w.script_result.get("message", "No qualifying account produced")}
                 return
             new.update(auto_generate=True, route_policy=w.env.get("ZAI_ROUTE_POLICY"),
+                       auto_run_id=w.env.get("ZAI_AUTO_RUN_ID", ""),
+                       auto_attempt_id=w.env.get("ZAI_AUTO_ATTEMPT_ID", ""),
                        cancelled=lambda: w.stopped or self._closed.is_set())
             route_file = Path(w.env["ZAI_AUTO_ROUTE_FILE"])
             try:
@@ -4004,23 +4087,29 @@ class GeneratorManager:
     def stop_all(self):
         if getattr(self, "auto_generate", None):
             self.auto_generate.stop()
-        for w in self.workers.values():
-            if w.alive():
+        with self._lock:
+            workers = list(self.workers.values())
+        for w in workers:
+            if not w.done.is_set():
                 w.stop()
 
     def shutdown(self) -> None:
         """Stop owned work permanently; queued routes cannot spawn after this."""
         if getattr(self, "auto_generate", None):
             self.auto_generate.shutdown()
+        try:
+            self._captcha_tickets.stop()
+        except Exception:
+            pass
         with self._lock:
             self._closed.set()
             self._claim_all_cancel.set()
             jobs = list(self.claims.values())
             workers = list(self.workers.values())
-            for job in jobs:
-                job.stop()
-            for worker in workers:
-                worker.stop()
+        for job in jobs:
+            job.stop()
+        for worker in workers:
+            worker.stop()
         try:
             self.checker.shutdown()
             for job in jobs + workers:
@@ -4056,9 +4145,10 @@ class GeneratorManager:
         return True
 
     def remove_finished_workers(self) -> int:
-        names = [n for n, w in self.workers.items() if w.done.is_set()]
-        for n in names:
-            self.workers.pop(n, None)
+        with self._lock:
+            names = [n for n, w in self.workers.items() if w.done.is_set()]
+            for n in names:
+                self.workers.pop(n, None)
         return len(names)
 
     # ---- per-account 100M claims (Accounts tab) ------------------------------ #
@@ -4098,7 +4188,7 @@ class GeneratorManager:
             name += "x"
         job = ClaimJob(name, email, mode, "", self.gen_dir, self.python_exe,
                        self._invite_code, data_dir=self.data_dir, kind=kind,
-                       child_env=self._child_env())
+                       child_env=self._child_env(), ticket_pool=self._captcha_tickets)
         job._internal_token = self.internal_token
         job.on_exit = self._claim_done
         job.lines.append("looking for a verified proxy…" if mode == "proxy"
@@ -4164,7 +4254,7 @@ class GeneratorManager:
                 if job.stopped or self._closed.is_set():
                     return
                 job.set_route(mode, proxy)
-                job.start()
+            job.start()
         except Exception as exc:
             log.exception("claim %s could not start", job.name)
             from .neterr import friendly
@@ -4341,7 +4431,9 @@ class GeneratorManager:
         return ""
 
     def claims_public(self) -> list[dict]:
-        return [j.to_public() for j in self.claims.values()]
+        with self._lock:
+            jobs = list(self.claims.values())
+        return [j.to_public() for j in jobs]
 
     def _adopt_python(self, py: str) -> None:
         """The environment setup settled on a (venv) interpreter: use it for
@@ -4371,16 +4463,20 @@ class GeneratorManager:
         return True
 
     def clear_finished_claims(self) -> int:
-        names = [n for n, j in self.claims.items() if not j.alive()]
-        for n in names:
-            self.claims.pop(n, None)
+        with self._lock:
+            names = [n for n, j in self.claims.items() if j.done.is_set()]
+            for n in names:
+                self.claims.pop(n, None)
         return len(names)
 
     def status(self) -> dict:
+        with self._lock:
+            workers = list(self.workers.values())
+            claims = list(self.claims.values())
         return {
             "options": self.options(),
-            "workers": [w.to_public() for w in self.workers.values()],
-            "claims": self.claims_public(),
-            "alive": sum(1 for w in self.workers.values() if w.alive()),
+            "workers": [w.to_public() for w in workers],
+            "claims": [j.to_public() for j in claims],
+            "alive": sum(1 for w in workers if w.alive()),
             "auto_generate": self.auto_generate.status(),
         }

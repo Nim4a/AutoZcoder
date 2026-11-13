@@ -159,7 +159,7 @@ async function claimStart(id, mode) {
   try {
     const r = await api.post("/admin/accounts/" + encodeURIComponent(id) + "/claim_start", { mode });
     if (r?.error) toast(r.error, "err");
-    else toast("Start Plan claim queued (" + mode + ") — watch it in Generator", "ok");
+    else toast("Claim queued (" + mode + ") — watch it in Generator", "ok");
   } catch (e) { toast("claim_start: " + e.message, "err"); }
 }
 
@@ -200,8 +200,11 @@ async function reloadPool(reload) {
 
 /* ------------------------------------------------------- login modal ---- */
 
-async function loginWithZcode(reload) {
+async function loginWithZcode(reload, signal) {
+  if (signal.aborted) return;
   let poll = null;
+  let closed = false;
+  const controller = new AbortController();
   const status = el("div", { class: "field__help", text: "Opening the approval page…" });
   const link = el("a", {
     class: "btn btn--primary btn--sm",
@@ -222,16 +225,30 @@ async function loginWithZcode(reload) {
     ]),
     el("div", { class: "modal__foot" }, button({
       label: "Cancel", variant: "ghost",
-      onClick: () => { api.post("/admin/dash/auth/login/cancel").catch(() => {}); close(); },
+      onClick: cancel,
     })),
   ]);
   const overlay = el("div", { class: "overlay" }, modal);
   document.body.append(overlay);
 
-  function close() { clearInterval(poll); overlay.remove(); }
+  function close() {
+    if (closed) return;
+    closed = true;
+    clearTimeout(poll);
+    controller.abort();
+    signal.removeEventListener("abort", cancel);
+    overlay.remove();
+  }
+  function cancel() {
+    if (closed) return;
+    close();
+    api.post("/admin/dash/auth/login/cancel").catch(() => {});
+  }
+  signal.addEventListener("abort", cancel, { once: true });
 
   try {
-    const start = await api.post("/admin/dash/auth/login/start");
+    const start = await api.post("/admin/dash/auth/login/start", {}, { signal: controller.signal });
+    if (closed || signal.aborted) return;
     if (start?.verification_url) {
       link.href = start.verification_url;
       link.style.display = "";
@@ -239,14 +256,17 @@ async function loginWithZcode(reload) {
       window.open(start.verification_url, "_blank", "noopener");
     }
   } catch (e) {
+    if (closed || signal.aborted || e.name === "AbortError") return;
     status.textContent = "Could not start login: " + e.message;
     status.className = "field__error";
     return;
   }
 
-  poll = setInterval(async () => {
+  async function checkStatus() {
+    if (closed || signal.aborted) return;
     try {
-      const st = await api.get("/admin/dash/auth/login/status");
+      const st = await api.get("/admin/dash/auth/login/status", { signal: controller.signal });
+      if (closed || signal.aborted) return;
       if (st.verification_url) {
         link.href = st.verification_url;
         link.style.display = "";
@@ -256,34 +276,52 @@ async function loginWithZcode(reload) {
         close();
         toast("Account added", "ok");
         reload();
+        return;
       } else if (["error", "failed", "expired", "cancelled"].includes(st.state)) {
-        clearInterval(poll);
         status.textContent = st.error || ("Login " + st.state + ". Start again to retry.");
         status.className = "field__error";
+        return;
       }
     } catch (_) { /* keep waiting */ }
-  }, 1500);
+    if (!closed && !signal.aborted) poll = setTimeout(checkStatus, 1500);
+  }
+  if (!closed && !signal.aborted) poll = setTimeout(checkStatus, 1500);
 }
 
 /* ------------------------------------------------------------ render ---- */
 
 function applyFilter(root) {
   const q = query.trim().toLowerCase();
-  let shown = 0;
+  let shown = 0, total = 0;
   for (const tr of $$("tbody tr[data-search]", root)) {
+    total++;
     const hit = !q || tr.dataset.search.includes(q);
     tr.hidden = !hit;
     if (hit) shown++;
   }
   const none = root.querySelector("[data-nomatch]");
-  if (none) none.hidden = shown > 0;
+  // Only a filtered-out non-empty table has "no matches"; an empty pool shows
+  // its own "No accounts yet" panel, not a filter message underneath it.
+  if (none) none.hidden = !(total > 0 && shown === 0);
 }
 
-function render(root, accounts, pool, reload, batch) {
+function render(root, accounts, pool, reload, batch, signal, campaign = {}) {
   const rows = accounts.map((a) => Object.assign(a, {
     __searchText: [a.email, a.id, a.state, a.source, ...(a.capped_models || [])]
       .filter(Boolean).join(" ").toLowerCase(),
   }));
+  // Weekend Build is a drop, not a permanent offer. Before the window opens
+  // the per-account claim would only burn the marketing impression and come
+  // back empty, so the buttons stay locked until Beijing Saturday 00:00.
+  const campaignOpen = !campaign.gate || campaign.active;
+  const campaignNote = campaign.active
+    ? "Weekend Build is open — closes " + relative(parseTime(campaign.ends_at))
+    : campaign.gate
+      ? "Weekend Build opens " + relative(parseTime(campaign.next_starts_at))
+      : null;
+  const claimTitle = (mode) => campaignOpen
+    ? "Claim Start Plan / Weekend Build card (" + mode + ")"
+    : "Locked until the Weekend Build window opens";
 
   const counts = pool.by_state || {};
   const summary = el("div", { class: "grid grid--metrics" }, [
@@ -306,7 +344,7 @@ function render(root, accounts, pool, reload, batch) {
   }));
 
   const bar = toolbar([
-    button({ label: "Login with Zcode", icon: "key", variant: "primary", onClick: () => loginWithZcode(reload) }),
+    button({ label: "Login with Zcode", icon: "key", variant: "primary", onClick: () => loginWithZcode(reload, signal) }),
     button({ label: "Import account", icon: "key", onClick: () => importJwt(reload) }),
     // No desktop Zcode app on a server: the import would always 404.
     gate(button({ label: "Import from app", icon: "copy", onClick: () => importFromApp(reload) }), "import_from_app"),
@@ -349,7 +387,7 @@ function render(root, accounts, pool, reload, batch) {
       title: "No accounts yet",
       text: "Sign in with Zcode to add the first one — no Zcode install needed.",
       actions: [
-        button({ label: "Login with Zcode", icon: "key", variant: "primary", onClick: () => loginWithZcode(reload) }),
+        button({ label: "Login with Zcode", icon: "key", variant: "primary", onClick: () => loginWithZcode(reload, signal) }),
         can("import_from_app")
           ? button({ label: "Import from app", onClick: () => importFromApp(reload) })
           : null,
@@ -375,8 +413,10 @@ function render(root, accounts, pool, reload, batch) {
         button({ icon: "copy", title: "Copy account for sharing", onClick: () => copyAccountForSharing(a.id) }),
         button({ icon: "refresh", title: "Reload token", onClick: () => accountAction("refresh", a.id, reload) }),
         button({ icon: "chart", title: "Check quotas", onClick: () => accountAction("balance", a.id, reload) }),
-        button({ icon: "bolt", title: "Claim Start Plan (proxy)", onClick: () => claimStart(a.id, "proxy") }),
-        button({ icon: "terminal", title: "Claim Start Plan (direct)", onClick: () => claimStart(a.id, "direct") }),
+        button({ icon: "bolt", title: claimTitle("proxy"), disabled: !campaignOpen,
+                 onClick: () => claimStart(a.id, "proxy") }),
+        button({ icon: "terminal", title: claimTitle("direct"), disabled: !campaignOpen,
+                 onClick: () => claimStart(a.id, "direct") }),
         button({ icon: "check", title: "Enable", onClick: () => accountAction("enable", a.id, reload) }),
         button({ icon: "eyeOff", title: "Remove", variant: "danger", onClick: () => removeAccount(a, reload) }),
       ]),
@@ -387,6 +427,7 @@ function render(root, accounts, pool, reload, batch) {
     title: "Pool",
     desc: rows.length
       ? "Quota resets and plan expiry use your local timezone."
+        + (campaignNote ? " " + campaignNote : "")
       : null,
     body: [body, el("div", {
       class: "empty__text", "data-nomatch": "", hidden: true,
@@ -403,19 +444,23 @@ function render(root, accounts, pool, reload, batch) {
 export async function mount({ root, signal }) {
   const batch = createClaimBatch({ signal, compact: true });
   const load = async () => {
-    const [accs, pool] = await Promise.all([
+    if (signal.aborted) return;
+    const [accs, pool, campaign] = await Promise.all([
       api.get("/admin/accounts", { signal }),
       api.get("/admin/pool/state", { signal }),
+      api.get("/admin/accounts/campaign_window", { signal }).catch(() => ({ gate: false })),
     ]);
+    if (signal.aborted) return;
     // Do not rebuild while the user is typing in the filter box.
     const active = document.activeElement;
     if (active && active.type === "search" && root.contains(active)) {
       return;
     }
-    render(root, accs.accounts || [], pool || {}, load, batch);
+    render(root, accs.accounts || [], pool || {}, load, batch, signal, campaign || {});
     batch.refresh();
   };
 
   await load();
   return { refresh: load };
 }
+

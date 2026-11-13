@@ -103,9 +103,15 @@ export async function mount({ root, signal }) {
   const boardBox = el("div", { class: "stack--tight" });
   const summaryBox = el("div", { class: "grid grid--metrics" });
   const savedNote = el("span", { class: "text-ok text-xs", hidden: true, text: "Saved" });
+  savedNote.setAttribute("role", "status");
+  const saveFeedback = el("span", { class: "text-warn text-xs", role: "status", hidden: true });
+  const statusError = el("div", { class: "notice notice--warn", role: "status", hidden: true });
 
   // Controls are created once so a 3s poll never steals focus mid-edit.
   const controls = {};
+  // Option-backed switch: kept outside `controls` because the field wrapper is
+  // a <label>, not an input.
+  let claimStartOn = true;
 
   function field(key, label, node, help) {
     controls[key] = node;
@@ -118,12 +124,24 @@ export async function mount({ root, signal }) {
 
   let saveTimer = null;
   let saveQueue = Promise.resolve();
+  let feedbackTimer = null;
+  let revision = 0;
+  let savedRevision = 0;
+  let destroyed = false;
   function saveOptions() {
+    revision++;
+    clearTimeout(feedbackTimer);
+    savedNote.hidden = true;
+    saveFeedback.hidden = false;
+    saveFeedback.className = "text-warn text-xs";
+    saveFeedback.textContent = "Unsaved changes";
     clearTimeout(saveTimer);
     saveTimer = setTimeout(() => persistOptions().catch(() => {}), 600);
   }
   function persistOptions() {
     clearTimeout(saveTimer);
+    saveTimer = null;
+    const snapshotRevision = revision;
     const body = {
       captcha: controls.captcha.value,
       captcha_strategy: controls.strategy.value,
@@ -133,23 +151,69 @@ export async function mount({ root, signal }) {
       pin_proxy: controls.pin.value.trim(),
       browser_display: controls.display.value,
       retries: parseInt(controls.retries.value, 10) || 0,
+      claim_start: claimStartOn,
       custom_ai_url: controls.aiUrl.value.trim(),
       custom_ai_model: controls.aiModel.value.trim(),
     };
     const aiKey = controls.aiKey.value.trim();
     if (aiKey) body.custom_ai_key = aiKey;
-    const saved = saveQueue.catch(() => {}).then(() => api.post("/admin/dash/generator/options", body));
-    saveQueue = saved;
-    return saved.then(() => {
-      savedNote.hidden = false;
-      setTimeout(() => { savedNote.hidden = true; }, 1600);
-    }).catch(e => { toast("Options were not saved: " + e.message, "err"); throw e; });
+    // Capture controls before queueing: navigation can detach them while an
+    // earlier save is still in flight. The flush intentionally outlives signal.
+    const saved = saveQueue.then(async () => {
+      const result = await api.post("/admin/dash/generator/options", body);
+      if (result?.ok === false || result?.error) throw new Error(result.error || "Save rejected");
+      savedRevision = Math.max(savedRevision, snapshotRevision);
+      if (snapshotRevision === revision) {
+        savedNote.hidden = false;
+        saveFeedback.hidden = true;
+        feedbackTimer = setTimeout(() => { savedNote.hidden = true; }, 1600);
+      }
+    }).catch(e => {
+      if (snapshotRevision === revision) {
+        clearTimeout(feedbackTimer);
+        savedNote.hidden = true;
+        saveFeedback.hidden = false;
+        saveFeedback.className = "text-err text-xs";
+        saveFeedback.textContent = "Options not saved. Edit to retry.";
+      }
+      toast("Options were not saved: " + e.message, "err");
+      throw e;
+    });
+    saveQueue = saved.catch(() => {});
+    return saved;
   }
+
+  function destroy() {
+    if (destroyed) return;
+    destroyed = true;
+    clearTimeout(feedbackTimer);
+    window.removeEventListener("beforeunload", warnUnsaved);
+    if (saveTimer !== null) persistOptions().catch(() => {});
+    auto.destroy();
+  }
+  signal.addEventListener("abort", destroy, { once: true });
+  function warnUnsaved(event) {
+    if (revision <= savedRevision) return;
+    event.preventDefault();
+    event.returnValue = "";
+  }
+  window.addEventListener("beforeunload", warnUnsaved);
 
   function buildOptions(o) {
     const select = (opts, value) => el("select", {
       class: "select", on: { change: () => { syncVisibility(); saveOptions(); } },
     }, opts.map(([v, label]) => el("option", { value: v, text: label, selected: String(value) === String(v) })));
+
+    claimStartOn = o.claim_start !== false;
+    const claimToggle = el("input", {
+      class: "switch__input", type: "checkbox", checked: claimStartOn,
+    });
+    const claimState = el("span", { class: "text-sm muted", text: claimStartOn ? "On" : "Off" });
+    claimToggle.addEventListener("change", () => {
+      claimStartOn = claimToggle.checked;
+      claimState.textContent = claimStartOn ? "On" : "Off";
+      saveOptions();
+    });
 
     fill(optionsBox, [
       field("count", "Browsers", el("input", {
@@ -160,6 +224,7 @@ export async function mount({ root, signal }) {
       field("captcha", "Captcha", select([
         ["auto", "auto — CV + AI vote"], ["ai", "ai — AI judge only"],
         ["classic", "classic — CV solver"],
+        ["mint", "mint — headless token (no drag)"],
         ...(can("manual_captcha") ? [["manual", "manual — I solve"]] : []),
       ], can("manual_captcha") || o.captcha !== "manual" ? o.captcha : "auto"),
         can("manual_captcha") ? null : "Manual solving needs a display; this host has none."),
@@ -201,13 +266,23 @@ export async function mount({ root, signal }) {
       field("retries", "Retries", el("input", {
         class: "input", type: "number", value: o.retries ?? 5, min: 0, max: 10, on: { input: saveOptions },
       })),
+      field("claim", "After signup", el("label", { class: "switch" }, [
+        claimToggle, el("span", { class: "switch__track" }), claimState,
+      ]), "Claims the Start Plan and any Global/Weekend Build card on offer. "
+        + "Off means a signup is kept only if the provider granted a plan by itself."),
     ]);
     controls.captcha.addEventListener("change", () => {
-      if (controls.captcha.value !== "manual") controls.strategy.value = controls.captcha.value;
+      // Only the drag solvers carry a strategy; manual and mint do not.
+      const value = controls.captcha.value;
+      if (value === "auto" || value === "ai" || value === "classic") {
+        controls.strategy.value = value;
+      }
       saveOptions();
     });
     controls.strategy.addEventListener("change", () => {
-      if (controls.captcha.value !== "manual") controls.captcha.value = controls.strategy.value;
+      if (["auto", "ai", "classic"].includes(controls.captcha.value)) {
+        controls.captcha.value = controls.strategy.value;
+      }
       saveOptions();
     });
   }
@@ -361,6 +436,7 @@ export async function mount({ root, signal }) {
     });
 
     fill(root, el("div", { class: "stack" }, [
+      statusError,
       isHeadless()
         ? el("div", { class: "notice notice--info" }, [
             el("b", { text: "Headless host. " }),
@@ -375,7 +451,7 @@ export async function mount({ root, signal }) {
       batch.node,
       card({
         title: "Options",
-        actions: savedNote,
+        actions: el("span", {}, [savedNote, saveFeedback]),
         body: optionsBox,
       }),
       el("div", { class: "cols" }, [aiCard, mail.node]),
@@ -390,23 +466,26 @@ export async function mount({ root, signal }) {
   }
 
   const load = async () => {
+    if (signal.aborted || destroyed) return;
     let st;
     try {
       st = await api.get("/admin/dash/generator/status", { signal });
     } catch (e) {
-      if (signal.aborted) return;
+      if (signal.aborted || destroyed || e.name === "AbortError") return;
       // Only an actual missing-scripts response warrants the locator. A brief
       // restart/network failure must not erase the current worker board.
       if (e.status === 404) {
         fill(root, locateCard(e.message, () => load()));
         status = null;
-      } else if (!status) {
-        fill(root, el("div", { class: "notice notice--warn", role: "status",
-          text: "Gateway temporarily unavailable: " + e.message + ". Use Refresh to retry; generator files have not necessarily disappeared." }));
+      } else {
+        statusError.textContent = "Gateway temporarily unavailable: " + e.message + ". Use Refresh to retry; generator files have not necessarily disappeared.";
+        statusError.hidden = false;
+        if (!status) fill(root, statusError);
       }
       return;
     }
-
+    if (signal.aborted || destroyed) return;
+    statusError.hidden = true;
     const firstPaint = !status;
     status = st;
     if (firstPaint) {
@@ -421,5 +500,5 @@ export async function mount({ root, signal }) {
   };
 
   await load();
-  return { refresh: load, destroy: () => { clearTimeout(saveTimer); auto.destroy(); } };
+  return { refresh: load, destroy };
 }

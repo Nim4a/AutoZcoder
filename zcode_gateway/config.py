@@ -175,13 +175,13 @@ class ServerConfig(BaseModel):
 
 class Fingerprint(BaseModel):
     user_agent: str = (
-        "ZCode/3.16.3 ai-sdk/provider-utils/4.0.27 runtime/node.js/24"
+        "ZCode/3.18.0 ai-sdk/provider-utils/4.0.27 runtime/node.js/24"
     )
     # The billing preview gift list (and the plan shown on /billing/balance)
     # is version-gated: 3.14.3..3.16.0 answer [], 3.16.1+ name the plan. A
     # 3.14.x fingerprint therefore reads as "this account has no plan" even
-    # when the Start Plan is active. 3.16.3 is the build this repo tracks.
-    client_version: str = "3.16.3"
+    # when the Start Plan is active. 3.18.0 is the build this repo tracks.
+    client_version: str = "3.18.0"
     core_version: str = "0.0.83"
     platform: str = "win32-x64"
     device_mid: str = Field(default_factory=default_device_mid)
@@ -237,6 +237,10 @@ class PoolConfig(BaseModel):
     # account for this long, then rotate. Per model, so other models on the
     # same account stay usable. 15 minutes by default.
     blocked_model_cooldown_seconds: int = 900
+    # Keep a conversation on the account that served its first turn, so later
+    # turns still see the earlier ones and the upstream prompt cache stays
+    # warm. Keyed by the client's session id; 0 disables it.
+    conversation_affinity_seconds: int = Field(default=600, ge=0)
 
 
 class AccountsConfig(BaseModel):
@@ -311,14 +315,25 @@ class GeneratorConfig(BaseModel):
     python_exe: str = ""               # python that can run ZCODEAUTO scripts ('' = auto-detect)
     # 'manual' = you solve the captcha yourself in a visible browser.
     # A visible browser is mandatory then (headless is forced off).
+    # 'mint' = no slider: the bundled captcha-mint sidecar mints the Aliyun
+    # verify param (traceless, the same source claims use) and the generator
+    # sends the signup POST itself; falls back to the drag solver if minting
+    # fails.
     captcha: str = Field(default_factory=lambda: "ai" if sys.platform.startswith("linux") else "manual")
     headless: bool = False             # only applies when captcha == 'auto'
     claim: bool = False                # legacy: invite Global Build (100M) claim after signup
     claim500: bool = False             # legacy: 1024 Dev Day 500M giveaway (withdrawn)
-    # Start Plan: the signup grant was removed, so the plan is claimed from the
-    # billing preview after signup. This is the default path now.
+    # Start Plan + campaign cards: the signup grant was removed, so the plan is
+    # claimed from the billing preview after signup, and the marketing feed is
+    # also walked for Global/Weekend Build cards (their ids rotate per drop).
+    # This is the default path now.
     claim_start: bool = True
     invite_code: str = ""              # YOUR referral code ('' = off)
+    # Prefetch Aliyun captcha tickets for claims, so the signup POST does not
+    # wait 10-30 s for a mint while the browser idles. Tokens die 90 s after
+    # minting, so only keep a couple; 0 disables the background minter.
+    captcha_tickets: int = Field(default=0, ge=0, le=8)
+    captcha_ticket_ttl_seconds: int = Field(default=75, ge=0, le=90)
     # Which proxy schemes the generator may pick from the pool:
     #   all | socks | socks5 | socks4 | http  (or a comma list: "socks5,http")
     # 'socks' = socks4+5 (default: residential-style passes the Starter gate).
@@ -338,6 +353,24 @@ class GeneratorConfig(BaseModel):
         return self
 
 
+class ClaimsConfig(BaseModel):
+    """Optional unattended daily claim-all run.
+
+    Fixed UTC offset, because Windows has no IANA database (`zoneinfo` would
+    raise). 8 = Asia/Shanghai, 3.5 = Tehran. Cards go live on Beijing time,
+    so the offset matters more than the machine's local clock.
+    """
+    daily_enabled: bool = False
+    daily_time: str = "19:02"
+    daily_utc_offset_hours: float = Field(default=8.0, ge=-12.0, le=14.0)
+    daily_mode: str = "direct"        # direct | proxy, same as the button
+    # Weekend Build drop: Saturday 00:00 -> Monday 00:00 Beijing. The
+    # dashboard enables the per-account claim buttons only inside it; set
+    # campaign_gate = false to keep them live all week.
+    campaign_utc_offset_hours: float = Field(default=8.0, ge=-12.0, le=14.0)
+    campaign_gate: bool = True
+
+
 class Config(BaseModel):
     server: ServerConfig = Field(default_factory=ServerConfig)
     upstream: UpstreamConfig = Field(default_factory=UpstreamConfig)
@@ -346,6 +379,7 @@ class Config(BaseModel):
     models: ModelsConfig = Field(default_factory=ModelsConfig)
     logging: LoggingConfig = Field(default_factory=LoggingConfig)
     generator: GeneratorConfig = Field(default_factory=GeneratorConfig)
+    claims: ClaimsConfig = Field(default_factory=ClaimsConfig)
     store: StoreConfig = Field(default_factory=StoreConfig)
     update: UpdateConfig = Field(default_factory=UpdateConfig)
 
@@ -371,6 +405,10 @@ class Config(BaseModel):
         self.accounts.pool_file = fix(self.accounts.pool_file)
         self.logging.capture_dir = fix(self.logging.capture_dir)
         self.store.sqlite_path = fix(self.store.sqlite_path)
+        if self.server.tls_cert:
+            self.server.tls_cert = fix(self.server.tls_cert)
+        if self.server.tls_key:
+            self.server.tls_key = fix(self.server.tls_key)
         # the folder is the base for relative paths; `_config_file` (set by
         # load_config) is the exact file the dashboard Settings tab writes back
         # to — cwd-relative fallbacks edited the wrong config.yaml when the exe

@@ -39,7 +39,7 @@ def service(cfg):
     pool=PoolManager(cfg.pool,[Account(id='one',access_token='test-token')])
     store=Store(cfg.store.sqlite_path)
     class FakeTokens:
-        async def refresh(self, account, force=False): return False
+        async def refresh(self, account, force=False, *, expected_credentials=None): return False
     svc=ChatService(cfg,pool,FakeTokens(),FakeClient(),Registry(),store,JsonlCapture(cfg.logging.capture_dir,False))
     yield svc
     store.close()
@@ -89,7 +89,7 @@ def test_zcode_headers():
     assert headers['x-device-mid']=='test-device'
     assert headers['http-referer']=='https://zcode.z.ai'
     assert 'x-device-mid' not in build_headers('fake-token',Fingerprint(device_mid='test-device'),include_device_mid=False)
-    assert headers['x-zcode-app-version']=='3.16.3'
+    assert headers['x-zcode-app-version']=='3.18.0'
     assert 'x-core-version' not in headers
 
 def test_multiline_sse():

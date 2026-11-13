@@ -214,6 +214,15 @@ def is_guest_token(token: str) -> bool:
 AVATAR_DATA_URI = ("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwC"
                    "AAAAC0lEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==")
 
+# chat.z.ai's signup widget is a DIFFERENT Aliyun scene from the ZCode-plan
+# claim/billing scene (`11xygtvd`): a token minted for the claim scene is
+# rejected here with "The captcha verification failed." (confirmed in the
+# signup HAR: InitCaptchaV3 SceneId=36qgs6xb, prefix no8xfe). The scene is
+# baked into the front-end bundle, so it is a default with an env override.
+SIGNUP_CAPTCHA_SCENE = os.environ.get('ZAI_SIGNUP_CAPTCHA_SCENE', '36qgs6xb')
+SIGNUP_CAPTCHA_PREFIX = os.environ.get('ZAI_SIGNUP_CAPTCHA_PREFIX', 'no8xfe')
+SIGNUP_CAPTCHA_REGION = os.environ.get('ZAI_SIGNUP_CAPTCHA_REGION', 'sgp')
+
 # Per-process output suffix so parallel runs (ZAI_OUT_SUFFIX=1,2,3) don't clobber.
 # Sorted layout (v1.0.5): results/ (accounts+plans+starter), profiles/ (chromium),
 # screenshots/ (debug png), logs/ (worker solve logs) — all under OUTPUT_DIR.
@@ -466,23 +475,40 @@ def kill_stale_browsers():
 # `captcha_verify_param`:
 #   {"Result":{"securityToken":"...","VerifyCode":"T001","VerifyResult":true,"certifyId":"..."}}
 # and the app's field decodes to base64({certifyId, sceneId, isSign:true, securityToken}).
-# `#aliyunCaptcha-verify-param` is EMPTY in this mode, so build it from the network.
-CAPTCHA_VERIFY_HOOK = r"""
+# `#aliyunCaptcha-verify-param` is EMPTY in this mode.
+#
+# This hook is a FALLBACK. The authoritative token is the one the app itself
+# puts into `POST /api/v1/auths/signup`, which signup() reads from the
+# intercepted request body. The scene id is fetched per run from
+# `/api/v1/client/configs` (see fetch_captcha_config); it is never hardcoded,
+# because a rotated scene produces a token the server rejects.
+#
+# Accept both response casings and both success codes: the SDK answers either
+# `Result`/`VerifyResult: true` or `result`/`VerifyCode: "T006"` depending on
+# whether the challenge ran interactive or traceless.
+def _captcha_verify_hook(scene: str) -> str:
+    return r"""
 (function () {
-  var SCENE = '36qgs6xb';
+  var SCENE = __SCENE__;
+  var PASS_CODES = ['T001', 'T006'];
   function b64(s) { try { return btoa(unescape(encodeURIComponent(s))); } catch (e) { return null; } }
   function capture(txt) {
     try {
       if (!txt || txt.indexOf('securityToken') === -1) return;
       var j = JSON.parse(txt);
-      var r = j && j.Result;
+      var r = j && (j.Result || j.result);
+      if (!r || !r.securityToken) return;
+      var code = r.VerifyCode || r.verifyCode || '';
       // Only a VERDICT of true is success material. Aliyun can return a
       // securityToken on failed verifies too — stashing that produced
       // false "success:hook" signals after a failed slide.
-      if (r && r.securityToken && (r.VerifyResult === true || r.VerifyCode === 'T001')) {
+      if (r.VerifyResult === true || PASS_CODES.indexOf(code) !== -1) {
         window.__verifyResp = r;
+        var scene = (window.__aliyunCaptchaOptions &&
+                     window.__aliyunCaptchaOptions.SceneId) || SCENE;
+        if (!scene || !r.certifyId) return;
         window.__verifyParam = b64(JSON.stringify({
-          certifyId: r.certifyId, sceneId: SCENE, isSign: true, securityToken: r.securityToken
+          certifyId: r.certifyId, sceneId: scene, isSign: true, securityToken: r.securityToken
         }));
       }
     } catch (e) {}
@@ -507,7 +533,117 @@ CAPTCHA_VERIFY_HOOK = r"""
     return os.apply(this, arguments);
   };
 })();
+""".replace('__SCENE__', json.dumps(scene or ''))
+
+
+def _captcha_options_hook() -> str:
+    """Record the widget's real init options, so a rotated scene is not stale.
+
+    The signup scene lives inside the front-end bundle; wrapping the global
+    `initAliyunCaptcha` captures the exact SceneId/prefix the widget will use.
+    Falls back to the constants when the app imports the SDK directly.
+    """
+    return r"""
+(function () {
+  var current = window.initAliyunCaptcha;
+  function wrap(fn) {
+    return function (opts) {
+      try {
+        if (opts && (opts.SceneId || opts.sceneId)) {
+          window.__aliyunCaptchaOptions = {
+            SceneId: opts.SceneId || opts.sceneId,
+            prefix: opts.prefix || opts.Prefix || ''
+          };
+        }
+      } catch (e) {}
+      return fn.apply(this, arguments);
+    };
+  }
+  try {
+    Object.defineProperty(window, 'initAliyunCaptcha', {
+      configurable: true,
+      get: function () { return current; },
+      set: function (fn) {
+        current = typeof fn === 'function' ? wrap(fn) : fn;
+      }
+    });
+  } catch (e) {}
+})();
 """
+
+
+def _signup_payload(name, email, password, captcha_param):
+    """JSON body for POST /api/v1/auths/signup, matching the web client.
+
+    The avatar must be the same data URI that finish_signup uses; the relative
+    `/user.png` path the client never sends is not accepted everywhere.
+    """
+    return {
+        'name': name,
+        'email': email,
+        'password': password,
+        'profile_image_url': AVATAR_DATA_URI,
+        'sso_redirect': None,
+        'captcha_verify_param': captcha_param,
+    }
+
+
+def _mint_captcha(log, scene='', region='', prefix='', tries=2):
+    """Mint an Aliyun verify param headlessly, without dragging the slider.
+
+    Reuses the claim path's minter (`ZAI_CAPTCHA_CMD` -> bundled captcha-mint)
+    so signup and claim share one proven token source: the SDK's traceless
+    verification runs in happy-dom and prints `<param> <region>`. Returns ''
+    when no minter is configured or the solver fails; the caller then falls
+    back to the in-page slider.
+
+    `scene`/`region`/`prefix` must be the SIGNUP scene, not the billing one —
+    a param minted for another scene is rejected by /auths/signup. The signup
+    scene serves an INPAINTING slider on some risk scores, which the traceless
+    minter cannot solve; `tries` retries because the served type varies.
+
+    `log` is either a callable or a logging.Logger: callers pass both, and
+    calling a Logger raised `'Logger' object is not callable` mid-signup.
+    """
+    emit = log if callable(log) else getattr(log, "info", None)
+    if emit is None:
+        emit = lambda _message: None
+    try:
+        from claim_start import _captcha_token
+    except Exception as e:
+        emit(f"  mint: claim_start import failed ({type(e).__name__}: {e})")
+        return ''
+    for attempt in range(1, max(1, int(tries)) + 1):
+        try:
+            param, _region = _captcha_token(emit, scene=scene, region=region,
+                                            prefix=prefix)
+        except Exception as e:
+            emit(f"  mint: solver crashed ({type(e).__name__}: {e})")
+            return ''
+        if param:
+            emit(f"  mint: verify param ready (len={len(param)}"
+                 f"{f', try {attempt}' if attempt > 1 else ''})")
+            return param
+        if attempt < tries:
+            emit(f"  mint: no traceless challenge (try {attempt}/{tries}) — retrying")
+    emit("  mint: no token (no sidecar configured or solver failed)")
+    return ''
+
+
+def fetch_captcha_config():
+    """Live Aliyun scene/prefix/region from `/api/v1/client/configs`.
+
+    Reuses claim_start's transport so the request leaves through the same exit
+    IP as the signup. Returns {} when unavailable; the caller then trusts only
+    the app's own captured parameter.
+    """
+    try:
+        from claim_start import _captcha_config
+        return _captcha_config(logger.info) or {}
+    except Exception as e:
+        logger.warning(f"captcha config unavailable ({type(e).__name__}) — "
+                       f"relying on the app's own verify param")
+        return {}
 
 
 class MailTM:
@@ -746,6 +882,15 @@ def signup(email, password, mail=None):
                         f"{ident['hardware_concurrency']}c/{ident['device_memory']}G · "
                         f"cc={ident['country']} · tz={ident['timezone_id']} · locale={ident['locale']}")
 
+            # chat.z.ai's signup widget runs its OWN Aliyun scene, not the
+            # ZCode billing scene the claim mints for (`11xygtvd`): a token for
+            # the wrong scene is rejected with "captcha verification failed".
+            # The app's init options are captured at runtime when the SDK was
+            # invoked through the global; the constant is the fallback.
+            captcha_scene = SIGNUP_CAPTCHA_SCENE
+            logger.info(f"    [captcha] signup scene={captcha_scene} "
+                        f"region={SIGNUP_CAPTCHA_REGION} prefix={SIGNUP_CAPTCHA_PREFIX}")
+
             account_profile = _account_profile(email)
             try:
                 shutil.rmtree(account_profile, ignore_errors=True)
@@ -767,12 +912,16 @@ def signup(email, password, mail=None):
             page = context.new_page()
             page.add_init_script(fingerprint.base_script(ident))
             page.add_init_script(fingerprint.noise_script(ident))
-            page.add_init_script(CAPTCHA_VERIFY_HOOK)
+            page.add_init_script(_captcha_options_hook())
+            page.add_init_script(_captcha_verify_hook(captcha_scene))
 
             # Capture the REAL auth token from the signup response's set-cookie.
             # Reading localStorage.token is wrong: it still holds the guest session
             # JWT minted on page load, which produced a false "account created".
-            captured = {'token': None, 'status': None, 'body': None, 'calls': []}
+            # Also keep the request body of the app's own signup POST: the
+            # `captcha_verify_param` in it is the authoritative, single-use token.
+            captured = {'token': None, 'status': None, 'body': None, 'calls': [],
+                        'verify_param': None, 'device_id': None}
 
             def _capture_auth(resp):
                 try:
@@ -783,6 +932,12 @@ def signup(email, password, mail=None):
                             method = resp.request.method
                         except Exception:
                             method = '?'
+                        try:
+                            did = (resp.request.headers or {}).get('x-device-id')
+                            if did and not captured['device_id']:
+                                captured['device_id'] = did
+                        except Exception:
+                            pass
                         captured['calls'].append((method, path, resp.status))
                         logger.info(f"    [auth] {method} {path} -> {resp.status}")
                         # The app auto-submits /auths/signup the moment the captcha passes.
@@ -793,6 +948,15 @@ def signup(email, password, mail=None):
                                 page.evaluate("window.__signupFired = true")
                             except Exception:
                                 pass
+                            try:
+                                body = resp.request.post_data_json or {}
+                            except Exception:
+                                body = {}
+                            token = str((body or {}).get('captcha_verify_param') or '')
+                            if token:
+                                captured['verify_param'] = token
+                                logger.info("    [captcha] captured the app's "
+                                            "captcha_verify_param")
                     if re.search(r'/api/v1/auths/(finish_)?signup', url):
                         captured['status'] = resp.status
                         try:
@@ -909,6 +1073,11 @@ def signup(email, password, mail=None):
                 _manual_env = env_flag('ZAI_MANUAL')
                 manual = (CONFIG.get('manual_captcha') if _manual_env is None
                           else _manual_env)
+                # Mint mode: get the Aliyun verify param from the bundled
+                # traceless minter instead of dragging the slider. The param is
+                # scene-wide, not session-bound, so the signup POST we send
+                # ourselves carries it (see _signup_payload below).
+                mint = env_flag('ZAI_CAPTCHA_MINT') and not manual
 
                 # strategy: ai | classic | auto (manual handled above).
                 # Mirror into CONFIG so CaptchaSolver/DistanceCalculator see it.
@@ -917,9 +1086,9 @@ def signup(email, password, mail=None):
                     CONFIG['captcha_strategy'] = _strategy
                 strategy = CONFIG.get('captcha_strategy', 'auto')
                 if not manual:
-                    logger.info(f"Captcha strategy: {strategy}")
+                    logger.info(f"Captcha strategy: {'mint' if mint else strategy}")
 
-                if not slider_ok and not manual:
+                if not slider_ok and not manual and not mint:
                     # The widget never rendered (page shows "Please complete the
                     # verification first"). In practice this is an IP/edge block: Aliyun
                     # refuses to serve the challenge. Grinding 15 attempts is pointless
@@ -931,10 +1100,32 @@ def signup(email, password, mail=None):
                     return 'CAPTCHA_NOT_LOADED'
 
                 solver = CaptchaSolver(logger, CONFIG)
+                minted_param = ''
                 if manual:
                     # Human solves it in the visible window; we just wait for the pass
                     # and then continue the API flow automatically.
                     result = 'MANUAL_OK' if solver.wait_for_manual_solve(page) else None
+                elif mint:
+                    # Mint for the scene the widget actually initialised with;
+                    # the constant covers the case where the app imported the
+                    # SDK directly and the wrapper never saw the options.
+                    opts = {}
+                    try:
+                        opts = page.evaluate(
+                            "() => window.__aliyunCaptchaOptions || null") or {}
+                    except Exception:
+                        opts = {}
+                    minted_param = _mint_captcha(
+                        logger,
+                        scene=str(opts.get('SceneId') or SIGNUP_CAPTCHA_SCENE),
+                        region=SIGNUP_CAPTCHA_REGION,
+                        prefix=str(opts.get('prefix') or SIGNUP_CAPTCHA_PREFIX))
+                    if minted_param:
+                        result = minted_param
+                    else:
+                        logger.warning("mint: no verify param — falling back to the "
+                                       "in-page slider solver")
+                        result = solver.solve(page)
                 else:
                     result = solver.solve(page)
 
@@ -975,28 +1166,58 @@ def signup(email, password, mail=None):
                 #                                    sso_redirect,captcha_verify_param}
                 #   POST /api/v1/auths/verify_email  {username,email,token}
                 #   POST /api/v1/auths/finish_signup {username,email,token,password,...}
-                captcha_param = None
-                try:
-                    captcha_param = page.evaluate(
-                        "() => window.__verifyParam"
-                        " || window.__captchaParam"
-                        " || (document.querySelector('#aliyunCaptcha-verify-param')||{}).value"
-                        " || null;")
-                except Exception:
-                    pass
+                def _signup_fired():
+                    return any(m == 'POST' and p.endswith('/auths/signup')
+                               for (m, p, s) in captured['calls'])
+
+                # Preference: the app's own request body > our hook's rebuilt
+                # token > the element value. A rebuilt token is only as good as
+                # the scene it was built for, so it never beats the real one.
+                # A minted token is different: the app never slides in mint
+                # mode, so it is the only token there is.
+                captcha_param = minted_param or captured['verify_param']
+                if not captcha_param:
+                    try:
+                        captcha_param = page.evaluate(
+                            "() => window.__verifyParam"
+                            " || window.__captchaParam"
+                            " || (document.querySelector('#aliyunCaptcha-verify-param')||{}).value"
+                            " || null;")
+                    except Exception:
+                        pass
                 if not captcha_param and isinstance(result, str) and len(result) > 40:
                     captcha_param = result
+
+                # A token in hand is not permission to submit: the SPA posts its
+                # own signup ~15s after the slide. Posting while we have a token
+                # produced two signup POSTs for one email (observed live), which
+                # trips the per-email rate limit and can half-create the account.
+                # Always give the app its window first; only POST if it never fires.
+                # A minted param means we never slid, so the app is not going to
+                # post: skip the wait and submit immediately.
+                if not _signup_fired() and not minted_param:
+                    deadline = time.time() + 20
+                    logger.info("Waiting up to 20s for the app's own signup POST")
+                    while time.time() < deadline:
+                        if _signup_fired():
+                            break
+                        if not captcha_param:
+                            captcha_param = captured['verify_param']
+                        time.sleep(0.25)
+                    captcha_param = captcha_param or captured['verify_param']
+
                 global LAST_CAPTCHA_PARAM
                 LAST_CAPTCHA_PARAM = captcha_param
                 logger.info(f"captcha_verify_param: {'captured' if captcha_param else 'MISSING'}")
 
-                def _page_post(path, payload):
+                def _page_post(path, payload, extra_headers=None):
                     return page.evaluate("""
                         async (a) => {
                             try {
                                 const r = await fetch(a.path, {
                                     method: 'POST',
-                                    headers: {'Content-Type': 'application/json'},
+                                    headers: Object.assign(
+                                        {'Content-Type': 'application/json'}, a.headers || {}),
                                     body: JSON.stringify(a.body),
                                 });
                                 let t = '';
@@ -1004,12 +1225,19 @@ def signup(email, password, mail=None):
                                 return { status: r.status, body: t };
                             } catch (e) { return { status: -1, body: String(e) }; }
                         }
-                    """, {'path': path, 'body': payload})
+                    """, {'path': path, 'body': payload, 'headers': extra_headers or {}})
+
+                # The app's own requests carry a device id; a bare fetch does not.
+                # Reuse the value the app already sent on this session.
+                device_id = captured['device_id']
+                signup_headers = {'x-region': os.environ.get('ZAI_X_REGION', 'overseas')}
+                if device_id:
+                    signup_headers['x-device-id'] = device_id
+                finish_headers = dict(signup_headers)
 
                 username = name
                 signup_status = None
-                app_fired = any(m == 'POST' and p.endswith('/auths/signup')
-                                for (m, p, s) in captured['calls'])
+                app_fired = _signup_fired()
                 if app_fired:
                     # The app already submitted on captcha pass. Re-POSTing would double
                     # submit and trip the 45s per-email rate limit.
@@ -1017,14 +1245,9 @@ def signup(email, password, mail=None):
                     logger.info(f"App already submitted signup (status={signup_status}) "
                                 f"— not re-POSTing")
                 elif captcha_param:
-                    r = _page_post('/api/v1/auths/signup', {
-                        'name': name,
-                        'email': email,
-                        'password': password,
-                        'profile_image_url': '/user.png',
-                        'sso_redirect': None,
-                        'captcha_verify_param': captcha_param,
-                    })
+                    r = _page_post('/api/v1/auths/signup',
+                                   _signup_payload(name, email, password, captcha_param),
+                                   signup_headers)
                     signup_status = r['status']
                     logger.info(f"signup: status={r['status']} body={str(r['body'])[:300]}")
                 else:
@@ -1093,8 +1316,11 @@ def signup(email, password, mail=None):
                 verify_status = None
                 finish_rate_limited = None   # (retry_after_s, scope) when IP-blocked
                 if verify_token:
+                    # verify_email deliberately omits x-device-id, matching the
+                    # app: the token, not the device, authorizes this step.
                     r = _page_post('/api/v1/auths/verify_email',
-                                   {'username': username, 'email': email, 'token': verify_token})
+                                   {'username': username, 'email': email, 'token': verify_token},
+                                   {'x-region': os.environ.get('ZAI_X_REGION', 'overseas')})
                     verify_status = r['status']
                     logger.info(f"verify_email: status={r['status']} body={str(r['body'])[:200]}")
                     # finish_signup returns the session token in its body:
@@ -1104,7 +1330,8 @@ def signup(email, password, mail=None):
                                    {'username': username, 'email': email, 'token': verify_token,
                                     'password': password,
                                     'profile_image_url': AVATAR_DATA_URI,
-                                     'sso_redirect': None})
+                                    'sso_redirect': None},
+                                   finish_headers)
                     finish_status = r['status']
                     logger.info(f"finish_signup: status={r['status']} body={str(r['body'])[:200]}")
                     try:
@@ -1425,6 +1652,14 @@ def _main(auto_result=None):
         auto_result.update(_auto_result('pool_empty'))
         return auto_result
 
+    # A proxy pinned in config.yaml lives only in CURRENT_PROXY; the API helpers
+    # (plan_check/claim_start/captcha config) read ZAI_PROXY. Without this the
+    # browser signs up through the proxy and every following claim goes direct
+    # from the home IP — two identities for one account.
+    if CURRENT_PROXY and not os.environ.get('ZAI_PROXY'):
+        set_proxy(CURRENT_PROXY)
+        logger.info(f"Using pinned proxy: {_redact_proxy(CURRENT_PROXY)}")
+
     mail = CatchAllMail(logger_instance=logger)
     if not mail.create_account():
         print("Failed to create mail account")
@@ -1640,13 +1875,15 @@ def _main(auto_result=None):
                 with open(ACC_FILE, 'a') as f:
                     f.write(f"{email}:{password}:{token}\n")
 
-                # Start Plan claim (billing preview -> billing/claim).
+                # Start Plan claim (billing preview + marketing feed -> billing/claim).
                 # The signup grant was removed: a fresh account is NOT given a
                 # plan, it is only *offered* one, and the offer is invisible to
-                # clients older than app_version 3.16.1. This runs for EVERY
-                # created account — gating it on `starter` (the old behaviour)
-                # made it unreachable once the signup grant disappeared.
-                # ZAI_CLAIM_START=0 disables it.
+                # clients older than app_version 3.16.1. The same pass also
+                # picks up Global/Weekend Build cards from /marketing/touch, so
+                # an account that already holds a Start Plan is still worth
+                # running. It runs for EVERY created account — gating it on
+                # `starter` (the old behaviour) made it unreachable once the
+                # signup grant disappeared. ZAI_CLAIM_START=0 disables it.
                 claim_start_on = os.environ.get('ZAI_CLAIM_START', '1').strip().lower() \
                     not in ('0', 'false', 'no', 'off')
                 # Legacy campaigns (withdrawn 2026-10): 100M invite Global Build
@@ -1664,7 +1901,8 @@ def _main(auto_result=None):
                     try:
                         from claim_start import claim_start as run_claim_start
                         rc = run_claim_start(token, log=logger.info,
-                                             force_direct=auto and route_policy == 'direct')
+                                             force_direct=auto and route_policy == 'direct',
+                                             **({'proxy_fallback': False} if auto else {}))
                         start_plan = bool(rc.get('claimed'))
                         start_plan_id = rc.get('plan_id') or ''
                         if start_plan and rc.get('already_claimed'):
